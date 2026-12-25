@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- TODO(security): 静的HTML配信のため frame-ancestors はHTTPヘッダ側で設定推奨（Muse Spaces内埋め込み運用を想定） -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none';">
+  <title>Muse 日本株 仮想売買ダッシュボード</title>
+  <link rel="stylesheet" href="./style.css">
+  <!-- Chart.js v4.4.7 固定バージョン + SRI。セキュリティのため定期的に最新パッチバージョンとSRIハッシュを更新してください -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" integrity="sha384-vsrfeLOOY6KuIYKDlmVH5UiBmgIdB1oEf7p01YgWHuqmOHfZr374+odEv96n9tNC" crossorigin="anonymous" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge">TSE SIM</div>
+        <div>
+          <h1>Muse 日本株 仮想売買ダッシュボード</h1>
+          <p class="subtitle">東証・現物1株単位・翌営業日始値約定（初期資金100万円 / 30万円未満で強制退場）</p>
+        </div>
+      </div>
+      <div class="header-meta">
+        <span id="seasonBadge" class="status-pill status-neutral">読み込み中...</span>
+        <span id="updatedAt" class="meta-text">更新日時: -</span>
+        <button id="reloadBtn" type="button" class="btn-secondary">再読み込み</button>
+      </div>
+    </header>
+
+    <section id="bannerArea" class="banner hidden" role="status" aria-live="polite">
+      <div id="bannerMessage" class="banner-text"></div>
+      <label id="filePickerLabel" class="file-picker-btn hidden" for="jsonFileInput">
+        dashboard.json を手動で読み込む
+        <input id="jsonFileInput" type="file" accept=".json,application/json" class="sr-only">
+      </label>
+    </section>
+
+    <main id="dashboardContent" class="main-grid">
+      <!-- KPIサマリー -->
+      <section class="kpi-grid" aria-label="主要指標">
+        <article class="card kpi-card">
+          <div class="kpi-label">総資産</div>
+          <div id="kpiTotalEquity" class="kpi-value">-</div>
+          <div id="kpiTotalPnl" class="kpi-sub">-</div>
+        </article>
+        <article class="card kpi-card">
+          <div class="kpi-label">現金残高</div>
+          <div id="kpiCash" class="kpi-value">-</div>
+          <div id="kpiCashWeight" class="kpi-sub">-</div>
+        </article>
+        <article class="card kpi-card">
+          <div class="kpi-label">保有株式評価額</div>
+          <div id="kpiMarketValue" class="kpi-value">-</div>
+          <div id="kpiPositionsCount" class="kpi-sub">-</div>
+        </article>
+        <article class="card kpi-card">
+          <div class="kpi-label">強制退場ライン（30万円）まで</div>
+          <div id="kpiBankruptMargin" class="kpi-value">-</div>
+          <div class="progress-track" aria-label="安全マージン">
+            <div id="survivalProgressBar" class="progress-fill"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- グラフエリア -->
+      <section class="charts-grid">
+        <article class="card chart-card chart-wide">
+          <div class="card-header">
+            <h2>資産推移（日次・JST）</h2>
+            <span class="card-note">基準: 100万円 / 退場ライン: 30万円</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="equityChart" aria-label="資産推移グラフ"></canvas>
+          </div>
+        </article>
+
+        <article class="card chart-card">
+          <div class="card-header">
+            <h2>ポートフォリオ構成比</h2>
+            <span class="card-note">1銘柄上限: 70%</span>
+          </div>
+          <div class="chart-box chart-box-doughnut">
+            <canvas id="allocationChart" aria-label="保有銘柄比率グラフ"></canvas>
+          </div>
+        </article>
+      </section>
+
+      <!-- 保有銘柄一覧 -->
+      <section class="card table-card">
+        <div class="card-header">
+          <h2>保有銘柄一覧</h2>
+          <span class="card-note">評価は直近の有効終値ベース</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ティッカー</th>
+                <th>銘柄名</th>
+                <th class="num">保有株数</th>
+                <th class="num">平均取得単価</th>
+                <th class="num">現在値</th>
+                <th class="num">評価額</th>
+                <th class="num">評価損益</th>
+                <th class="num">構成比</th>
+              </tr>
+            </thead>
+            <tbody id="positionsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 未約定注文（PENDING） -->
+      <section class="card table-card">
+        <div class="card-header">
+          <h2>翌営業日 約定予定の注文（PENDING）</h2>
+          <span class="card-note">翌営業日の東証始値（Open）で約定</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>受付日</th>
+                <th>約定予定日</th>
+                <th>売買</th>
+                <th>銘柄</th>
+                <th class="num">指定株数 / 予算</th>
+                <th>判断理由</th>
+              </tr>
+            </thead>
+            <tbody id="pendingBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 売買履歴 -->
+      <section class="card table-card">
+        <div class="card-header">
+          <h2>売買履歴</h2>
+          <span id="tradesCountNote" class="card-note">-</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>約定日</th>
+                <th>区分</th>
+                <th>銘柄</th>
+                <th class="num">株数</th>
+                <th class="num">約定始値</th>
+                <th class="num">約定金額</th>
+                <th class="num">実現損益</th>
+                <th>判断理由</th>
+              </tr>
+            </thead>
+            <tbody id="tradesBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- シーズン履歴 -->
+      <section class="card table-card">
+        <div class="card-header">
+          <h2>シーズン履歴</h2>
+          <span class="card-note">全シーズンの成績アーカイブ</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>シーズン</th>
+                <th>状態</th>
+                <th>開始日時（JST）</th>
+                <th>終了日時（JST）</th>
+                <th class="num">初期資金</th>
+                <th class="num">最終 / 現在資産</th>
+                <th class="num">トータルリターン</th>
+              </tr>
+            </thead>
+            <tbody id="seasonsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>Muse Auto Paper Trade — 静的ダッシュボード（サーバーレス・ローカル完結設計）</p>
+    </footer>
+  </div>
+</body>
+</html>
